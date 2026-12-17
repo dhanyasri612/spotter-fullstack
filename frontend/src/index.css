@@ -1,0 +1,36 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:ital,opsz,wght@0,14..32,300..900;1,14..32,300..900&display=swap');
+
+:root {
+  --navy: #0F1B33;
+  --blue: #2563EB;
+  --blue-h: #1D4ED8;
+  --bg: #F8F9FB;
+  --surface: #FFFFFF;
+  --surface-2: #F3F5F8;
+  --border: #E4E8EF;
+  --border-s: #D0D6E0;
+  --ink: #111827;
+  --ink-2: #374151;
+  --muted: #6B7280;
+  --muted-l: #9CA3AF;
+
+  --r-sm: 6px;
+  --r:    10px;
+  --r-lg: 14px;
+  --r-xl: 18px;
+
+  font-family: 'Inter', system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--bg);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+body   { margin: 0; min-height: 100vh; }
+button { cursor: pointer; font: inherit; border: 0; background: none; padding: 0; }
+input, select { font: inherit; color: inherit; }
+a { color: inherit; text-decoration: none; }
+#root { min-height: 100vh; display: flex; flex-direction: column; }
+::selection { background: rgba(37,99,235,.15); }
