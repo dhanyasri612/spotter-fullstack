@@ -43,12 +43,28 @@ export default function App() {
   );
 
   useEffect(() => {
-    let alive = true;
-    checkHealth()
-      .then(() => alive && setOnline(true))
-      .catch(() => alive && setOnline(false));
-    return () => { alive = false; };
-  }, []);
+  let alive = true;
+
+  const checkBackend = async () => {
+    try {
+      await checkHealth();
+      if (alive) setOnline(true);
+    } catch (error) {
+      if (alive) setOnline(false);
+    }
+  };
+
+  // Check immediately when the app loads
+  checkBackend();
+
+  // Retry every 15 seconds
+  const intervalId = setInterval(checkBackend, 15000);
+
+  return () => {
+    alive = false;
+    clearInterval(intervalId);
+  };
+}, []);
 
   async function handleSubmit(e) {
     e.preventDefault();
