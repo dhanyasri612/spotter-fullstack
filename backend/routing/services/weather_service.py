@@ -19,6 +19,8 @@ avoid repeated API traffic.
 import logging
 import time
 import os
+from concurrent.futures import ThreadPoolExecutor
+from email.utils import parsedate_to_datetime
 from datetime import datetime, timedelta, timezone
 
 
@@ -37,6 +39,13 @@ VISUAL_CROSSING_API_URL = (
 
 VISUAL_CROSSING_API_KEY = os.getenv("VISUAL_CROSSING_API_KEY")
 FALLBACK_CACHE_TTL_SECONDS = 30 * 60
+
+# Keep fallback concurrency modest to reduce provider load and request latency.
+VISUAL_CROSSING_MAX_WORKERS = 5
+VISUAL_CROSSING_TIMEOUT_SECONDS = 12
+OPEN_METEO_TIMEOUT_SECONDS = 15
+OPEN_METEO_DEFAULT_COOLDOWN_SECONDS = 15 * 60
+OPEN_METEO_MAX_COOLDOWN_SECONDS = 24 * 60 * 60
 
 HOURLY_VARIABLES = (
     "wind_speed_10m",
@@ -60,6 +69,7 @@ CACHE_TTL_SECONDS = 15 * 60
 ARRIVAL_MATCH_TOLERANCE_MINUTES = 45
 
 _forecast_cache = {}
+_open_meteo_cooldown_until = 0.0
 
 
 class WeatherProviderError(ValueError):
@@ -112,13 +122,52 @@ def _fetch_batch(points):
         "forecast_days": FORECAST_DAYS,
     }
 
-    response = requests.get(WEATHER_API_URL, params=params, timeout=30)
+    global _open_meteo_cooldown_until
+
+    # Avoid repeatedly calling Open-Meteo while it has asked us to wait.
+    if time.monotonic() < _open_meteo_cooldown_until:
+        raise WeatherProviderError(
+            "Open-Meteo is temporarily cooling down after a rate limit."
+        )
+
+    response = requests.get(
+        WEATHER_API_URL,
+        params=params,
+        timeout=OPEN_METEO_TIMEOUT_SECONDS,
+    )
 
     if response.status_code == 429:
+        retry_after = response.headers.get("Retry-After")
+        cooldown_seconds = OPEN_METEO_DEFAULT_COOLDOWN_SECONDS
+
+        if retry_after:
+            try:
+                cooldown_seconds = int(float(retry_after))
+            except (TypeError, ValueError):
+                try:
+                    retry_at = parsedate_to_datetime(retry_after)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=timezone.utc)
+                    cooldown_seconds = max(
+                        0,
+                        int((retry_at - datetime.now(timezone.utc)).total_seconds()),
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    cooldown_seconds = OPEN_METEO_DEFAULT_COOLDOWN_SECONDS
+
+        # Respect Retry-After, with a bounded in-process cooldown.
+        cooldown_seconds = min(
+            max(cooldown_seconds, OPEN_METEO_DEFAULT_COOLDOWN_SECONDS),
+            OPEN_METEO_MAX_COOLDOWN_SECONDS,
+        )
+        _open_meteo_cooldown_until = time.monotonic() + cooldown_seconds
+
         logger.warning(
-            "Open-Meteo rate limit. Response: %s | Retry-After: %s",
-            response.text[:500],
-            response.headers.get("Retry-After"),
+            "Open-Meteo rate limit. Response: %s | Retry-After: %s | "
+            "cooldown_seconds: %s",
+            response.text[:300],
+            retry_after,
+            cooldown_seconds,
         )
         raise WeatherProviderError(
             "Weather provider rate limit reached. Please retry shortly."
@@ -175,7 +224,7 @@ def _fetch_visual_crossing(latitude, longitude):
         response = requests.get(
             f"{VISUAL_CROSSING_API_URL}/{location}",
             params=params,
-            timeout=30,
+            timeout=VISUAL_CROSSING_TIMEOUT_SECONDS,
         )
 
         response.raise_for_status()
@@ -281,10 +330,12 @@ def _fetch_visual_crossing(latitude, longitude):
         return None
 
 def get_forecasts(points):
-    """Return forecasts for a list of ``(latitude, longitude)`` tuples.
+    """Return forecasts keyed by rounded coordinates.
 
-    Results are returned as a dict keyed by cache key, so repeated or
-    nearby coordinates resolve from cache instead of new API calls.
+    Open-Meteo is attempted first unless it is in its rate-limit cooldown.
+    Missing primary forecasts are fetched from Visual Crossing concurrently
+    with a conservative worker limit. Failed forecasts remain None (Unknown
+    to the risk engine); they are never converted to zero-valued weather.
     """
 
     results = {}
@@ -292,16 +343,24 @@ def get_forecasts(points):
     missing_keys = []
     now = time.monotonic()
 
+    # Deduplicate coordinates while preserving the first occurrence.
     for latitude, longitude in points:
         key = _cache_key(latitude, longitude)
         cached = _forecast_cache.get(key)
 
-        if cached and now - cached["fetched_at"] < CACHE_TTL_SECONDS:
-            results[key] = cached["forecast"]
-            continue
+        if cached:
+            provider = cached.get("provider", "open_meteo")
+            ttl = (
+                FALLBACK_CACHE_TTL_SECONDS
+                if provider == "visual_crossing"
+                else CACHE_TTL_SECONDS
+            )
+            if now - cached["fetched_at"] < ttl:
+                results[key] = cached["forecast"]
+                continue
 
-        results.setdefault(key, None)
-        if results[key] is None and key not in missing_keys:
+        if key not in missing_keys:
+            results[key] = None
             missing.append((latitude, longitude))
             missing_keys.append(key)
 
@@ -309,38 +368,90 @@ def get_forecasts(points):
         batch = missing[start : start + FORECAST_BATCH_SIZE]
 
         try:
+            if time.monotonic() < _open_meteo_cooldown_until:
+                raise WeatherProviderError(
+                    "Open-Meteo is in rate-limit cooldown; using fallback."
+                )
+
             forecasts = _fetch_batch(batch)
+
+            # A malformed/short provider response must not silently drop
+            # coordinates. Treat missing entries as unavailable from primary.
+            if len(forecasts) < len(batch):
+                forecasts = list(forecasts) + [None] * (
+                    len(batch) - len(forecasts)
+                )
+            elif len(forecasts) > len(batch):
+                forecasts = forecasts[: len(batch)]
 
         except (requests.RequestException, WeatherProviderError) as exc:
             logger.warning(
-                "Open-Meteo failed. Trying Visual Crossing fallback: %s",
+                "Open-Meteo unavailable. Trying Visual Crossing fallback: %s",
                 exc,
             )
             forecasts = [None] * len(batch)
 
-        for (latitude, longitude), forecast in zip(batch, forecasts):
+        fallback_jobs = [
+            (index, latitude, longitude)
+            for index, ((latitude, longitude), forecast)
+            in enumerate(zip(batch, forecasts))
+            if forecast is None
+        ]
 
-            key = _cache_key(latitude, longitude)
-
-            # Try the backup provider if Open-Meteo did not return data.
-            if forecast is None:
-                forecast = _fetch_visual_crossing(
-                    latitude,
-                    longitude,
+        fallback_results = {}
+        if fallback_jobs and VISUAL_CROSSING_API_KEY:
+            # Each coordinate remains an independent request, but a small
+            # thread pool prevents dozens of sequential network waits.
+            with ThreadPoolExecutor(
+                max_workers=min(
+                    VISUAL_CROSSING_MAX_WORKERS,
+                    len(fallback_jobs),
                 )
+            ) as executor:
+                future_to_job = {
+                    executor.submit(
+                        _fetch_visual_crossing,
+                        latitude,
+                        longitude,
+                    ): (index, latitude, longitude)
+                    for index, latitude, longitude in fallback_jobs
+                }
+
+                for future, job in future_to_job.items():
+                    index, latitude, longitude = job
+                    try:
+                        fallback_results[index] = future.result()
+                    except Exception as exc:
+                        logger.warning(
+                            "Visual Crossing fallback raised an error for %s: %s",
+                            _cache_key(latitude, longitude),
+                            exc,
+                        )
+                        fallback_results[index] = None
+
+        for index, ((latitude, longitude), forecast) in enumerate(
+            zip(batch, forecasts)
+        ):
+            key = _cache_key(latitude, longitude)
+            provider = "open_meteo"
+
+            if forecast is None:
+                forecast = fallback_results.get(index)
+                provider = "visual_crossing"
 
             if forecast is None:
                 logger.warning(
                     "Both weather providers failed for checkpoint %s",
                     key,
                 )
+                results[key] = None
                 continue
 
             _forecast_cache[key] = {
                 "forecast": forecast,
                 "fetched_at": time.monotonic(),
+                "provider": provider,
             }
-
             results[key] = forecast
 
     return results

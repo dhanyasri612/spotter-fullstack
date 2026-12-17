@@ -164,21 +164,43 @@ def _analyze_checkpoints(route, checkpoints, forecasts, departure_time, load_wei
     )
 
 
-def analyze_route(route, departure_time, load_weight_lb, interval_miles):
-    """Analyze weather and risk for one alternative route."""
+def analyze_route(
+    route,
+    departure_time,
+    load_weight_lb,
+    interval_miles,
+    prepared_checkpoints=None,
+    shared_forecasts=None,
+):
+    """Analyze one route using prepared checkpoints and shared weather data.
 
-    checkpoints, effective_interval_miles, spacing_warning = generate_checkpoints(
-        route,
-        departure_time,
-        interval_miles=interval_miles,
-    )
+    The optional arguments allow analyze_routes() to generate checkpoints
+    for all alternatives and fetch weather once, avoiding repeated provider
+    requests for coordinates shared by multiple routes.
+    """
 
-    forecasts = get_forecasts(
-        [
-            (checkpoint["latitude"], checkpoint["longitude"])
-            for checkpoint in checkpoints
-        ]
-    )
+    if prepared_checkpoints is None:
+        checkpoints, effective_interval_miles, spacing_warning = (
+            generate_checkpoints(
+                route,
+                departure_time,
+                interval_miles=interval_miles,
+            )
+        )
+    else:
+        checkpoints, effective_interval_miles, spacing_warning = (
+            prepared_checkpoints
+        )
+
+    if shared_forecasts is None:
+        forecasts = get_forecasts(
+            [
+                (checkpoint["latitude"], checkpoint["longitude"])
+                for checkpoint in checkpoints
+            ]
+        )
+    else:
+        forecasts = shared_forecasts
 
     (
         analyzed_checkpoints,
@@ -470,14 +492,47 @@ def analyze_routes(
 
     routing_result = get_alternative_routes(origin, destination)
 
+    # Generate checkpoints for every alternative route first.
+    prepared_routes = []
+    all_checkpoints = []
+
+    for route in routing_result["routes"]:
+        checkpoints, effective_interval_miles, spacing_warning = (
+            generate_checkpoints(
+                route,
+                departure_time,
+                interval_miles=interval_miles,
+            )
+        )
+
+        prepared_checkpoints = (
+            checkpoints,
+            effective_interval_miles,
+            spacing_warning,
+        )
+        prepared_routes.append((route, prepared_checkpoints))
+        all_checkpoints.extend(checkpoints)
+
+    # Fetch weather once for all alternatives. get_forecasts() normalizes
+    # coordinates to its cache keys, so shared checkpoints are reused.
+    shared_forecasts = get_forecasts(
+        [
+            (checkpoint["latitude"], checkpoint["longitude"])
+            for checkpoint in all_checkpoints
+        ]
+    )
+
+    # Analyze each route using the same forecast dictionary.
     analyzed_routes = [
         analyze_route(
             route,
             departure_time,
             load_weight_lb,
             interval_miles,
+            prepared_checkpoints=prepared_checkpoints,
+            shared_forecasts=shared_forecasts,
         )
-        for route in routing_result["routes"]
+        for route, prepared_checkpoints in prepared_routes
     ]
 
     analyzed_routes = rank_routes(analyzed_routes)
