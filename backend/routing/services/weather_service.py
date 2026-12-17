@@ -18,13 +18,25 @@ avoid repeated API traffic.
 
 import logging
 import time
+import os
 from datetime import datetime, timedelta, timezone
 
+
 import requests
+from dotenv import load_dotenv
+
+load_dotenv()
 
 logger = logging.getLogger("routing.weather_service")
 
 WEATHER_API_URL = "https://api.open-meteo.com/v1/forecast"
+VISUAL_CROSSING_API_URL = (
+    "https://weather.visualcrossing.com/"
+    "VisualCrossingWebServices/rest/services/timeline"
+)
+
+VISUAL_CROSSING_API_KEY = os.getenv("VISUAL_CROSSING_API_KEY")
+FALLBACK_CACHE_TTL_SECONDS = 30 * 60
 
 HOURLY_VARIABLES = (
     "wind_speed_10m",
@@ -136,6 +148,138 @@ def _fetch_batch(points):
     return forecasts
 
 
+def _fetch_visual_crossing(latitude, longitude):
+    """
+    Fetch a seven-day-compatible hourly forecast from Visual Crossing
+    and normalize it to the existing Open-Meteo forecast structure.
+    """
+
+    if not VISUAL_CROSSING_API_KEY:
+        logger.warning("Visual Crossing API key is not configured.")
+        return None
+
+    location = f"{float(latitude):.4f},{float(longitude):.4f}"
+
+    params = {
+        "key": VISUAL_CROSSING_API_KEY,
+        "unitGroup": "us",
+        "include": "hours",
+        "elements": (
+            "datetime,datetimeEpoch,windspeed,"
+            "precip,preciptype,snow"
+        ),
+        "contentType": "json",
+    }
+
+    try:
+        response = requests.get(
+            f"{VISUAL_CROSSING_API_URL}/{location}",
+            params=params,
+            timeout=30,
+        )
+
+        response.raise_for_status()
+        data = response.json()
+
+        times = []
+        wind_values = []
+        precipitation_values = []
+        rain_values = []
+        snow_values = []
+
+        for day in data.get("days", []):
+            for hour in day.get("hours", []):
+                epoch = hour.get("datetimeEpoch")
+
+                if epoch is None:
+                    continue
+
+                # datetimeEpoch represents an absolute UTC timestamp.
+                utc_time = datetime.fromtimestamp(
+                    float(epoch), tz=timezone.utc
+                )
+
+                times.append(
+                    utc_time.strftime("%Y-%m-%dT%H:%M")
+                )
+
+                wind = hour.get("windspeed")
+                precipitation = hour.get("precip")
+                snow = hour.get("snow")
+                precipitation_types = hour.get("preciptype")
+
+                if isinstance(precipitation_types, str):
+                    precipitation_types = [precipitation_types]
+
+                precipitation_types = precipitation_types or []
+
+                wind_values.append(wind)
+                precipitation_values.append(precipitation)
+
+                # Do not interpret total precipitation as rain when
+                # the provider identifies snow or leaves its type unknown.
+                if precipitation == 0:
+                    rain_values.append(0.0)
+                    snow_values.append(0.0)
+                else:
+                    rain_values.append(
+                        precipitation
+                        if "rain" in precipitation_types
+                        else None
+                    )
+
+                    snow_values.append(
+                        snow
+                        if snow is not None
+                        else (
+                            0.0
+                            if "snow" not in precipitation_types
+                            else None
+                        )
+                    )
+
+        if not times:
+            logger.warning(
+                "Visual Crossing returned no hourly data for %s",
+                location,
+            )
+            return None
+
+        normalized = {
+            "latitude": data.get("latitude", latitude),
+            "longitude": data.get("longitude", longitude),
+            "hourly": {
+                "time": times,
+                "wind_speed_10m": wind_values,
+                "precipitation": precipitation_values,
+                "rain": rain_values,
+                "snowfall": snow_values,
+            },
+        }
+
+        logger.info(
+            "Visual Crossing fallback succeeded for %s",
+            location,
+        )
+
+        return normalized
+
+    except requests.RequestException as exc:
+        logger.warning(
+            "Visual Crossing request failed for %s: %s",
+            location,
+            exc,
+        )
+        return None
+
+    except (ValueError, TypeError, KeyError) as exc:
+        logger.warning(
+            "Could not normalize Visual Crossing response for %s: %s",
+            location,
+            exc,
+        )
+        return None
+
 def get_forecasts(points):
     """Return forecasts for a list of ``(latitude, longitude)`` tuples.
 
@@ -163,23 +307,40 @@ def get_forecasts(points):
 
     for start in range(0, len(missing), FORECAST_BATCH_SIZE):
         batch = missing[start : start + FORECAST_BATCH_SIZE]
+
         try:
             forecasts = _fetch_batch(batch)
-        except requests.RequestException as exc:
-            logger.warning("Weather batch request failed: %s", exc)
-            continue
-        except WeatherProviderError as exc:
-            logger.warning("Weather provider error: %s", exc)
-            continue
+
+        except (requests.RequestException, WeatherProviderError) as exc:
+            logger.warning(
+                "Open-Meteo failed. Trying Visual Crossing fallback: %s",
+                exc,
+            )
+            forecasts = [None] * len(batch)
 
         for (latitude, longitude), forecast in zip(batch, forecasts):
+
             key = _cache_key(latitude, longitude)
+
+            # Try the backup provider if Open-Meteo did not return data.
             if forecast is None:
+                forecast = _fetch_visual_crossing(
+                    latitude,
+                    longitude,
+                )
+
+            if forecast is None:
+                logger.warning(
+                    "Both weather providers failed for checkpoint %s",
+                    key,
+                )
                 continue
+
             _forecast_cache[key] = {
                 "forecast": forecast,
                 "fetched_at": time.monotonic(),
             }
+
             results[key] = forecast
 
     return results
