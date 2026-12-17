@@ -103,6 +103,11 @@ def _fetch_batch(points):
     response = requests.get(WEATHER_API_URL, params=params, timeout=30)
 
     if response.status_code == 429:
+        logger.warning(
+            "Open-Meteo rate limit. Response: %s | Retry-After: %s",
+            response.text[:500],
+            response.headers.get("Retry-After"),
+        )
         raise WeatherProviderError(
             "Weather provider rate limit reached. Please retry shortly."
         )
